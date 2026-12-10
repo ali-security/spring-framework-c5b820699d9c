@@ -16,13 +16,16 @@
 
 package org.springframework.util;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.locks.Lock;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import org.springframework.core.convert.ConversionService;
 import org.springframework.core.convert.support.DefaultConversionService;
@@ -498,6 +501,43 @@ class MimeTypeTests {
 		MimeType deserialized = SerializationTestUtils.serializeAndDeserialize(original);
 		assertThat(deserialized).isEqualTo(original);
 		assertThat(original).isEqualTo(deserialized);
+	}
+
+	@Test
+	@Timeout(10)
+	void parseMimeTypeWaitsForCacheEvictionWhenTooManyWritesArePending() throws Exception {
+		int writes = 5_000;
+
+		// Hold the eviction lock of the shared mime type cache so that pending writes
+		// cannot be drained: distinct mime types must not grow the cache without bound.
+		Field cacheField = MimeTypeUtils.class.getDeclaredField("cachedMimeTypes");
+		cacheField.setAccessible(true);
+		ConcurrentLruCache<?, ?> cache = (ConcurrentLruCache<?, ?>) cacheField.get(null);
+		Field evictionLockField = ConcurrentLruCache.class.getDeclaredField("evictionLock");
+		evictionLockField.setAccessible(true);
+		Lock evictionLock = (Lock) evictionLockField.get(cache);
+
+		Thread writer = new Thread(() -> {
+			for (int i = 0; i < writes; i++) {
+				MimeTypeUtils.parseMimeType("text/x-type-" + i);
+			}
+		});
+
+		evictionLock.lock();
+		try {
+			writer.start();
+			while (writer.isAlive() && writer.getState() != Thread.State.WAITING) {
+				Thread.sleep(10);
+			}
+			assertThat(writer.getState()).as("writer state").isEqualTo(Thread.State.WAITING);
+			assertThat(cache.size()).as("cache size").isLessThan(writes);
+		}
+		finally {
+			evictionLock.unlock();
+		}
+		writer.join();
+
+		assertThat(cache.size()).as("cache size").isEqualTo(cache.capacity());
 	}
 
 }
